@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ai::skills::SkillProvider;
 use chrono::Local;
 use pathfinder_color::ColorU;
 use smol_str::SmolStr;
@@ -269,6 +270,7 @@ fn test_detect_known_agents() {
                 ("agy", CLIAgent::Antigravity),
                 ("omp", CLIAgent::OhMyPi),
                 ("grok", CLIAgent::Grok),
+                ("muse", CLIAgent::Muse),
                 ("warp", CLIAgent::WarpTui),
                 ("warp-dev", CLIAgent::WarpTui),
                 ("./script/run-tui", CLIAgent::WarpTui),
@@ -295,6 +297,11 @@ fn test_detect_with_arguments() {
                 CLIAgent::detect("gemini chat", None, None, ctx),
                 Some(CLIAgent::Gemini),
             );
+            assert_eq!(
+                CLIAgent::detect(r#"muse exec "ping""#, None, None, ctx),
+                Some(CLIAgent::Muse),
+            );
+            assert_eq!(CLIAgent::detect("npx muse", None, None, ctx), None);
         });
     });
 }
@@ -306,6 +313,23 @@ fn test_grok_public_configuration() {
     assert!(CLIAgent::Grok.supports_bash_mode());
     assert_eq!(CLIAgent::Grok.skill_command_prefix(), "/");
     assert_eq!(CLIAgent::Grok.icon(), Some(Icon::GrokLogo));
+}
+
+#[test]
+fn test_muse_public_configuration() {
+    assert_eq!(CLIAgent::Muse.command_prefix(), "muse");
+    assert_eq!(CLIAgent::Muse.display_name(), "Muse Code");
+    assert!(CLIAgent::Muse.supports_bash_mode());
+    assert_eq!(CLIAgent::Muse.skill_command_prefix(), "/");
+    assert_eq!(CLIAgent::Muse.icon(), Some(Icon::MuseLogo));
+    assert_eq!(
+        CLIAgent::Muse.supported_skill_providers(),
+        &[
+            SkillProvider::Agents,
+            SkillProvider::Claude,
+            SkillProvider::Codex,
+        ]
+    );
 }
 
 #[test]
@@ -636,6 +660,42 @@ fn test_warp_tui_does_not_match_other_commands() {
     assert!(!CLIAgent::WarpTui.matches_command("", None));
     // `cargo run` is a known non-match (the first token is `cargo`).
     assert!(!CLIAgent::WarpTui.matches_command("cargo run -p warp_tui", None));
+}
+
+#[test]
+fn test_warp_tui_does_not_match_acp_bridge() {
+    assert!(
+        !CLIAgent::WarpTui.matches_command("warp acp-bridge --launch-file /tmp/launch.json", None)
+    );
+    assert!(!CLIAgent::WarpTui.matches_command(
+        "/Applications/WarpLocal.app/Contents/MacOS/warp acp-bridge --launch-file /tmp/launch.json",
+        Some(EscapeChar::Backslash),
+    ));
+    assert!(
+        !CLIAgent::WarpTui
+            .matches_command("warp-dev acp-bridge --launch-file /tmp/launch.json", None,)
+    );
+}
+
+#[test]
+fn test_warp_tui_does_not_match_acp_bridge_with_shell_syntax() {
+    assert!(!CLIAgent::WarpTui.matches_command(
+        "FOO=bar '/Applications/Warp Local.app/Contents/MacOS/warp' 'acp-bridge' --launch-file /tmp/launch.json",
+        Some(EscapeChar::Backslash),
+    ));
+    assert!(!CLIAgent::WarpTui.matches_command(
+        r#""C:\Program Files\Warp\warp" acp-bridge --launch-file launch.json"#,
+        Some(EscapeChar::Backtick),
+    ));
+}
+
+#[test]
+fn test_warp_tui_matches_acp_bridge_as_an_argument() {
+    assert!(CLIAgent::WarpTui.matches_command("warp --prompt acp-bridge", None));
+    assert!(CLIAgent::WarpTui.matches_command(
+        "FOO=bar warp --prompt 'acp-bridge'",
+        Some(EscapeChar::Backslash),
+    ));
 }
 
 #[test]

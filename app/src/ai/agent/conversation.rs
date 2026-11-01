@@ -5,6 +5,7 @@ use ai::document::AIDocumentId;
 use ai::skills::SkillPathOrigin;
 use anyhow::Context as _;
 use chrono::{DateTime, Local, TimeZone};
+use indexmap::IndexMap;
 use itertools::Itertools as _;
 use vec1::{Size0Error, Vec1};
 use warp_cli::agent::Harness;
@@ -23,6 +24,7 @@ use warpui::color::ColorU;
 use warpui::{AppContext, EntityId, ModelContext, SingletonEntity};
 
 use super::api::ServerConversationToken;
+pub use super::conversation_driver::ConversationDriver;
 use super::task::helper::*;
 use super::task::transaction::{SavedTask, Transaction};
 use super::task::{
@@ -310,9 +312,7 @@ pub struct AIConversation {
     /// Unique ID for this conversation.
     id: AIConversationId,
 
-    /// Whether this conversation is being shared from a different warp instance
-    /// (i.e. is not a local conversation).
-    is_viewing_shared_session: bool,
+    driver: ConversationDriver,
     task_store: TaskStore,
     optimistic_cli_subagent_subtask_id: Option<TaskId>,
 
@@ -404,15 +404,9 @@ pub struct AIConversation {
     /// Artifacts created during this conversation (plans, PRs, etc.).
     artifacts: Vec<Artifact>,
 
-    /// Whether the AIConversation is being used as a vehicle for a CLI conversation, that
-    /// doesn't have a full internal representation but uses an AIConversationId to render
-    /// in the agent view.
-    is_cli_agent_transcript: bool,
-
     // TODO(advait): Group child-agent-only fields (parent_agent_id,
     // agent_name, orchestration_harness_type, parent_conversation_id,
-    // is_remote_child, pinned) into a ChildAgentState sub-struct. See
-    // PR #10777 review.
+    // pinned) into a ChildAgentState sub-struct. See PR #10777 review.
     /// Server-side identifier of the parent agent that spawned this child, if any.
     /// For current orchestration, this holds the parent's `run_id`. Persisted as
     /// `parent_agent_id` for serde compatibility with older conversation data.
@@ -423,11 +417,6 @@ pub struct AIConversation {
     orchestration_harness_type: Option<String>,
     /// The local conversation ID of the parent that spawned this child, if any.
     parent_conversation_id: Option<AIConversationId>,
-    /// True when this conversation is a placeholder for a child agent executing
-    /// on a remote worker. The parent's client does not drive execution for
-    /// these conversations — the remote worker's own client handles status
-    /// reporting.
-    is_remote_child: bool,
 
     /// The last event sequence number observed from the v2 orchestration
     /// event log. Used on restore to resume event delivery without
@@ -442,6 +431,10 @@ pub struct AIConversation {
     /// Whether the user has pinned this child agent in the
     /// orchestration pill bar. Persisted via `AgentConversationData.pinned`.
     pinned: bool,
+
+    /// Server-side last-update time of the remote run a remote-child conversation stands in
+    /// for. Lets a placeholder with no exchanges sort by recency alongside hydrated siblings.
+    remote_run_updated_at: Option<DateTime<Local>>,
 
     /// How this conversation's status synchronizes to the server task row. Not persisted: it
     /// only matters for the live process that bootstrapped the conversation, and a restored
@@ -469,14 +462,22 @@ pub(crate) fn artifact_from_fork_proto(
 
 impl AIConversation {
     pub fn new(is_viewing_shared_session: bool, is_cli_agent_transcript: bool) -> Self {
+        let driver = match (is_viewing_shared_session, is_cli_agent_transcript) {
+            (true, _) => ConversationDriver::SharedSessionViewer,
+            (false, true) => ConversationDriver::CliAgentTranscript,
+            (false, false) => ConversationDriver::Native,
+        };
+        Self::with_driver(driver)
+    }
+
+    pub fn with_driver(driver: ConversationDriver) -> Self {
         let root_task = Task::new_optimistic_root();
         Self {
             id: AIConversationId::new(),
             task_store: TaskStore::with_root_task(root_task),
             optimistic_cli_subagent_subtask_id: None,
             code_review: None,
-            is_viewing_shared_session,
-            is_cli_agent_transcript,
+            driver,
             todo_lists: vec![],
             status: ConversationStatus::InProgress,
             status_error: None,
@@ -502,10 +503,10 @@ impl AIConversation {
             agent_name: None,
             orchestration_harness_type: None,
             parent_conversation_id: None,
-            is_remote_child: false,
             last_event_sequence: None,
             orchestration_configs: HashMap::new(),
             pinned: false,
+            remote_run_updated_at: None,
             task_sync_mode: TaskSyncMode::default(),
             use_warp_credits_instead_of_chatgpt: false,
         }
@@ -723,11 +724,15 @@ impl AIConversation {
                 false,
             )
         };
+        let driver = if is_remote_child {
+            ConversationDriver::RemoteChild
+        } else {
+            ConversationDriver::Native
+        };
 
         Ok(Self {
             id,
-            is_viewing_shared_session: false,
-            is_cli_agent_transcript: false,
+            driver,
             task_store,
             status,
             status_error: None,
@@ -757,10 +762,10 @@ impl AIConversation {
             agent_name,
             orchestration_harness_type,
             parent_conversation_id,
-            is_remote_child,
             last_event_sequence,
             orchestration_configs: HashMap::new(),
             pinned,
+            remote_run_updated_at: None,
             task_sync_mode: TaskSyncMode::default(),
             use_warp_credits_instead_of_chatgpt,
         })
@@ -782,16 +787,36 @@ impl AIConversation {
         self.task_store.rebuild_exchange_index();
     }
 
+    pub fn driver(&self) -> ConversationDriver {
+        self.driver
+    }
+
+    pub fn set_driver(&mut self, driver: ConversationDriver) {
+        self.driver = driver;
+    }
+
+    /// Whether the conversation is a [`ConversationDriver::SharedSessionViewer`]. Prefer asking
+    /// [`ConversationDriver`] the behavioural question at hand (`owns_turn_lifecycle`,
+    /// `reconstructs_inputs_from_messages`, `is_read_only_ui`, ...) instead.
     pub fn is_viewing_shared_session(&self) -> bool {
-        self.is_viewing_shared_session
+        matches!(self.driver, ConversationDriver::SharedSessionViewer)
     }
 
+    /// Switches the driver to [`ConversationDriver::SharedSessionViewer`], or back to
+    /// [`ConversationDriver::Native`] when `false` and the conversation was a viewer. Prefer
+    /// [`Self::set_driver`].
     pub fn set_is_viewing_shared_session(&mut self, is_viewing_shared_session: bool) {
-        self.is_viewing_shared_session = is_viewing_shared_session;
+        if is_viewing_shared_session {
+            self.driver = ConversationDriver::SharedSessionViewer;
+        } else if self.is_viewing_shared_session() {
+            self.driver = ConversationDriver::Native;
+        }
     }
 
+    /// Whether the conversation is a [`ConversationDriver::CliAgentTranscript`]. Prefer
+    /// [`ConversationDriver::is_read_only_ui`] where that is the question being asked.
     pub fn is_cli_agent_transcript(&self) -> bool {
-        self.is_cli_agent_transcript
+        matches!(self.driver, ConversationDriver::CliAgentTranscript)
     }
 
     pub fn was_summarized(&self) -> bool {
@@ -1349,16 +1374,24 @@ impl AIConversation {
         self.parent_conversation_id.is_some() || self.parent_agent_id.is_some()
     }
 
-    /// Returns true if this is a placeholder for a child agent executing on a
-    /// remote worker. The parent's client should not report task status for
-    /// these — the remote worker handles it.
+    /// Whether the conversation is a [`ConversationDriver::RemoteChild`]. Prefer asking
+    /// [`ConversationDriver`] the behavioural question at hand (`owns_turn_lifecycle`,
+    /// `reports_task_status`, `is_persisted_locally`, ...) instead.
     pub fn is_remote_child(&self) -> bool {
-        self.is_remote_child
+        matches!(self.driver, ConversationDriver::RemoteChild)
     }
 
-    /// Marks this conversation as a remote child placeholder.
+    /// Switches the driver to [`ConversationDriver::RemoteChild`]. Prefer [`Self::set_driver`].
     pub fn mark_as_remote_child(&mut self) {
-        self.is_remote_child = true;
+        self.driver = ConversationDriver::RemoteChild;
+    }
+
+    pub fn remote_run_updated_at(&self) -> Option<DateTime<Local>> {
+        self.remote_run_updated_at
+    }
+
+    pub fn set_remote_run_updated_at(&mut self, updated_at: DateTime<Local>) {
+        self.remote_run_updated_at = Some(updated_at);
     }
 
     /// Returns how this conversation's status synchronizes to the server task row.
@@ -1802,10 +1835,14 @@ impl AIConversation {
         self.fallback_display_title = Some(title);
     }
 
-    /// Returns the last time this conversation was modified (i.e., when the latest exchange was started).
+    /// Returns the last time this conversation was modified. For a remote child this is the
+    /// run's server-side update time, so the value doesn't change once the transcript is
+    /// loaded; otherwise it is when the latest exchange finished (or started).
     pub fn last_modified_at(&self) -> Option<DateTime<Local>> {
-        self.latest_exchange()
-            .map(|e| e.finish_time.unwrap_or(e.start_time))
+        self.remote_run_updated_at.or_else(|| {
+            self.latest_exchange()
+                .map(|e| e.finish_time.unwrap_or(e.start_time))
+        })
     }
 
     /// Returns artifacts created during this conversation.
@@ -2142,7 +2179,11 @@ impl AIConversation {
             ..
         } = request_input;
 
-        for (task_id, inputs) in input_messages.into_iter() {
+        let mut inputs_by_task: IndexMap<TaskId, Vec<AIAgentInput>> = IndexMap::new();
+        for (task_id, inputs) in input_messages {
+            inputs_by_task.entry(task_id).or_default().extend(inputs);
+        }
+        for (task_id, inputs) in inputs_by_task {
             let should_hide = inputs
                 .iter()
                 .any(|input| input.is_passive_suggestion_trigger());
@@ -2169,13 +2210,16 @@ impl AIConversation {
             let new_exchange_id = new_exchange.id;
             self.append_exchange_to_task(&task_id, new_exchange)?;
 
-            self.added_exchanges_by_response.insert(
-                stream_id.clone(),
-                Vec1::new(AddedExchange {
-                    task_id: task_id.clone(),
-                    exchange_id: new_exchange_id,
-                }),
-            );
+            let added_exchange = AddedExchange {
+                task_id: task_id.clone(),
+                exchange_id: new_exchange_id,
+            };
+            if let Some(added_exchanges) = self.added_exchanges_by_response.get_mut(&stream_id) {
+                added_exchanges.push(added_exchange);
+            } else {
+                self.added_exchanges_by_response
+                    .insert(stream_id.clone(), Vec1::new(added_exchange));
+            }
 
             if should_hide {
                 self.hidden_exchanges.insert(new_exchange_id);
@@ -2559,7 +2603,7 @@ impl AIConversation {
             task_id,
         } in added_exchanges.into_iter()
         {
-            let is_viewing_shared_session = self.is_viewing_shared_session;
+            let is_viewing_shared_session = self.is_viewing_shared_session();
             let task = self
                 .task_store
                 .get(&task_id)
@@ -2690,7 +2734,7 @@ impl AIConversation {
             task_id,
         } in added_exchanges.into_iter()
         {
-            let is_viewing_shared_session = self.is_viewing_shared_session;
+            let is_viewing_shared_session = self.is_viewing_shared_session();
             let task = self
                 .task_store
                 .get(&task_id)
@@ -2757,7 +2801,7 @@ impl AIConversation {
             .get(task_id)
             .ok_or(UpdateConversationError::TaskNotFound)?
             .clone();
-        let is_viewing_shared_session = self.is_viewing_shared_session;
+        let is_viewing_shared_session = self.is_viewing_shared_session();
         let exchange = self.get_exchange_to_update(exchange_id)?;
         let AIAgentOutputStatus::Streaming {
             output: Some(output),
@@ -2926,7 +2970,7 @@ impl AIConversation {
                             // sent on this client). Once we reconstruct these inputs, we will insert them
                             // to mimic the normal conversation flow. (If this is not a shared session, the
                             // exchange inputs will already be populated).
-                            self.is_viewing_shared_session,
+                            self.driver.reconstructs_inputs_from_messages(),
                         );
 
                         // Subtasks can come pre-populated with messages (for example: an advice subagent
@@ -2948,7 +2992,7 @@ impl AIConversation {
                             Vec::new()
                         };
 
-                        if self.is_viewing_shared_session {
+                        if self.is_viewing_shared_session() {
                             // shared session viewers should move the current stream's new exchange from the root to the
                             // newly created subtask so there's exactly one "new" exchange and it
                             // belongs to the subtask (mirrors sharer semantics after optimistic upgrade).
@@ -3157,7 +3201,7 @@ impl AIConversation {
                         Some(api::message::Message::ToolCallResult(tcr)) => {
                             // Shared-session viewers do not own temp directories created by
                             // conversation search subagents.
-                            if !self.is_viewing_shared_session
+                            if !self.is_viewing_shared_session()
                                 && matches!(
                                     &tcr.result,
                                     Some(api::message::tool_call_result::Result::Subagent(_))
@@ -3262,7 +3306,7 @@ impl AIConversation {
                     // sent on this client). Once we reconstruct these inputs, we will insert them
                     // to mimic the normal conversation flow. (If this is not a shared session, the
                     // exchange inputs will already be populated).
-                    self.is_viewing_shared_session,
+                    self.driver.reconstructs_inputs_from_messages(),
                 )?;
 
                 self.task_store.insert(task);
@@ -3349,7 +3393,8 @@ impl AIConversation {
 
                 let current_todo_list = self.todo_lists.last().cloned();
                 let current_comment_state = self.code_review.as_ref().cloned();
-                let is_viewing_shared_session = self.is_viewing_shared_session;
+                let reconstructs_inputs_from_messages =
+                    self.driver.reconstructs_inputs_from_messages();
                 // In shared-session viewers, we have to reconstruct what the original user input
                 // was using subsequent conversation messages (as the original input was not
                 // sent on this client). Once we reconstruct these inputs, we will insert them
@@ -3367,7 +3412,7 @@ impl AIConversation {
                                 skill_path_origin,
                             },
                             mask,
-                            is_viewing_shared_session,
+                            reconstructs_inputs_from_messages,
                         )
                         .map(|(exchange_id, msg)| (exchange_id, msg.todos_op().cloned()))
                     })
@@ -3920,14 +3965,26 @@ impl AIConversation {
         }
     }
 
+    /// The conversation as the `ConversationData` the server stores for native history.
+    // Only the ACP harness runner in `agent_sdk` uploads it, and that is not built for wasm.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn to_conversation_data(&self) -> api::ConversationData {
+        api::ConversationData {
+            tasks: self
+                .all_tasks()
+                .filter_map(|task| task.source_for_persistence())
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn write_updated_conversation_state(
         &mut self,
         ctx: &mut ModelContext<BlocklistAIHistoryModel>,
     ) {
-        // Don't persist viewer conversations (e.g. shared sessions).
         // Remote child placeholder conversations are rediscovered on restore via the
         // ancestor-list seed, so a persisted row would only risk going stale.
-        if self.is_viewing_shared_session || self.is_remote_child {
+        if !self.driver.is_persisted_locally() {
             return;
         }
 
@@ -3995,7 +4052,7 @@ impl AIConversation {
                 agent_name: self.agent_name.clone(),
                 orchestration_harness_type: self.orchestration_harness_type.clone(),
                 parent_conversation_id: self.parent_conversation_id.map(|id| id.to_string()),
-                is_remote_child: self.is_remote_child,
+                is_remote_child: self.is_remote_child(),
                 // Legacy field; retained for backward-compatible
                 // deserialization but no longer written. The optimistic-root
                 // case is now handled by `Task::source_for_persistence`
@@ -4859,6 +4916,7 @@ pub enum AIAgentHarness {
     Oz,
     ClaudeCode,
     Gemini,
+    Pi,
     Codex,
     Unknown,
 }

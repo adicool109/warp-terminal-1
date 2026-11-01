@@ -5,7 +5,9 @@ use std::{fs, io};
 use chrono::DateTime;
 use serde_json::{Value, json};
 
-use super::{CacheMetadata, CacheMetadataError, CacheUsage, write_cache_metadata};
+#[cfg(unix)]
+use super::prepare_cache_metadata_directory;
+use super::{CacheMetadataError, CacheUsage, write_cache_metadata};
 
 fn usage(path: &str, mode: &str, targets: &[&str]) -> CacheUsage {
     CacheUsage {
@@ -58,21 +60,28 @@ fn snapshot_records_mixed_usage_with_sorted_unique_targets() {
 
     write_cache_metadata(root.path(), usages).unwrap();
 
-    let document: CacheMetadata =
-        serde_json::from_slice(&fs::read(metadata_path(root.path())).unwrap()).unwrap();
-    assert_eq!(document.version, 1);
-    assert_eq!(document.user_request.len(), 2);
-    let build = &document.user_request["repos/key/target"];
-    assert_eq!(build.source, "warp");
-    assert_eq!(build.cache_framework.as_deref(), Some("rust"));
-    assert_eq!(build.mount_target, ["/work/a/target", "/work/z/target"]);
-    let git = &document.user_request["git-mirrors"];
-    assert_eq!(git.source, "warp");
-    assert_eq!(git.cache_framework.as_deref(), Some("git"));
-    assert!(git.mount_target.is_empty());
-    assert!(document.updated_at.ends_with('Z'));
+    let document = read_document(root.path());
+    assert_eq!(document.as_object().unwrap().len(), 3);
+    assert_eq!(document["version"], 1);
     assert_eq!(
-        DateTime::parse_from_rfc3339(&document.updated_at)
+        document["user_request"],
+        json!({
+            "repos/key/target": {
+                "source": "warp",
+                "cache_framework": "rust",
+                "mount_target": ["/work/a/target", "/work/z/target"]
+            },
+            "git-mirrors": {
+                "source": "warp",
+                "cache_framework": "git",
+                "mount_target": []
+            }
+        })
+    );
+    let updated_at = document["updated_at"].as_str().unwrap();
+    assert!(updated_at.ends_with('Z'));
+    assert_eq!(
+        DateTime::parse_from_rfc3339(updated_at)
             .unwrap()
             .offset()
             .local_minus_utc(),
@@ -93,11 +102,11 @@ fn snapshot_omits_inherited_usage() {
 
     let document = read_document(root.path());
     assert_eq!(
-        document["userRequest"],
-        json!({"git-mirrors": {"source": "warp", "cacheFramework": "git", "mountTarget": []}})
+        document["user_request"],
+        json!({"git-mirrors": {"source": "warp", "cache_framework": "git", "mount_target": []}})
     );
     assert!(document.get("future").is_none());
-    assert!(document.get("user_request").is_none());
+    assert!(document.get("userRequest").is_none());
 }
 
 #[test]
@@ -108,21 +117,21 @@ fn malformed_document_is_replaced() {
     write_cache_metadata(root.path(), [usage("git-mirrors", "git", &[])]).unwrap();
 
     assert_eq!(
-        read_document(root.path())["userRequest"],
-        json!({"git-mirrors": {"source": "warp", "cacheFramework": "git", "mountTarget": []}})
+        read_document(root.path())["user_request"],
+        json!({"git-mirrors": {"source": "warp", "cache_framework": "git", "mount_target": []}})
     );
 }
 
 #[test]
 fn unsupported_version_is_replaced() {
     let root = tempfile::tempdir().unwrap();
-    existing_document(root.path(), br#"{"version":2,"userRequest":{"old":{}}}"#);
+    existing_document(root.path(), br#"{"version":2,"user_request":{"old":{}}}"#);
 
     write_cache_metadata(root.path(), []).unwrap();
 
     let document = read_document(root.path());
     assert_eq!(document["version"], 1);
-    assert_eq!(document["userRequest"], json!({}));
+    assert_eq!(document["user_request"], json!({}));
 }
 
 #[test]
@@ -136,8 +145,8 @@ fn redundant_relative_components_share_one_normalized_key() {
     write_cache_metadata(&root.path().join("child/.."), usages).unwrap();
 
     assert_eq!(
-        read_document(root.path())["userRequest"],
-        json!({"shared/cache": {"source": "warp", "cacheFramework": "rust", "mountTarget": ["/work/a", "/work/b"]}})
+        read_document(root.path())["user_request"],
+        json!({"shared/cache": {"source": "warp", "cache_framework": "rust", "mount_target": ["/work/a", "/work/b"]}})
     );
 }
 
@@ -155,11 +164,11 @@ fn ambiguous_or_empty_modes_omit_framework() {
     write_cache_metadata(root.path(), usages).unwrap();
 
     assert_eq!(
-        read_document(root.path())["userRequest"],
+        read_document(root.path())["user_request"],
         json!({
-            "shared/cache": {"source": "warp", "mountTarget": ["/work/a", "/work/z"]},
-            "shared/manual": {"source": "warp", "mountTarget": ["/work/manual"]},
-            "shared/mixed": {"source": "warp", "mountTarget": ["/work/known", "/work/unknown"]}
+            "shared/cache": {"source": "warp", "mount_target": ["/work/a", "/work/z"]},
+            "shared/manual": {"source": "warp", "mount_target": ["/work/manual"]},
+            "shared/mixed": {"source": "warp", "mount_target": ["/work/known", "/work/unknown"]}
         })
     );
 }
@@ -288,8 +297,8 @@ fn final_symlink_is_replaced_without_changing_its_target() {
     );
     assert_eq!(fs::read(outside.path()).unwrap(), b"unchanged");
     assert_eq!(
-        read_document(root.path())["userRequest"],
-        json!({"git-mirrors": {"source": "warp", "cacheFramework": "git", "mountTarget": []}})
+        read_document(root.path())["user_request"],
+        json!({"git-mirrors": {"source": "warp", "cache_framework": "git", "mount_target": []}})
     );
 }
 
@@ -304,7 +313,7 @@ fn hardlinked_document_is_replaced_without_changing_other_links() {
     write_cache_metadata(root.path(), []).unwrap();
 
     assert_eq!(fs::read(outside.path()).unwrap(), b"unchanged");
-    assert_eq!(read_document(root.path())["userRequest"], json!({}));
+    assert_eq!(read_document(root.path())["user_request"], json!({}));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -351,8 +360,8 @@ fn fifo_document_is_replaced_without_opening_it() {
             .is_file()
     );
     assert_eq!(
-        read_document(root.path())["userRequest"],
-        json!({"git-mirrors": {"source": "warp", "cacheFramework": "git", "mountTarget": []}})
+        read_document(root.path())["user_request"],
+        json!({"git-mirrors": {"source": "warp", "cache_framework": "git", "mount_target": []}})
     );
 }
 
@@ -362,10 +371,64 @@ fn symlinked_metadata_directory_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), root.path().join(".ns")).unwrap();
+    assert!(matches!(
+        futures::executor::block_on(prepare_cache_metadata_directory(root.path(), |_| async {
+            panic!("symlinked metadata directory must not escalate")
+        })),
+        Err(CacheMetadataError::Symlink)
+    ));
 
     assert!(matches!(
         write_cache_metadata(root.path(), [usage("git-mirrors", "git", &[])]),
         Err(CacheMetadataError::Symlink)
     ));
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_directory_escalates_when_cache_root_is_not_writable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Mutex;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join(".ns");
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let operations = Mutex::new(Vec::new());
+    futures::executor::block_on(prepare_cache_metadata_directory(root.path(), |command| {
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(command.get_program(), "sudo");
+        assert_eq!(args[0], "-n");
+        assert_eq!(Path::new(args.last().unwrap()), directory);
+        if args[1] == "mkdir" {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        } else {
+            assert_eq!(args[2], "-h");
+            assert_eq!(args[3], "--");
+            assert_eq!(args[4], crate::current_owner().as_str());
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        operations.lock().unwrap().push(args[1].to_owned());
+        futures::future::ready(Ok(Vec::new()))
+    }))
+    .unwrap();
+    write_cache_metadata(root.path(), [usage("git-mirrors", "git", &[])]).unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        *operations.lock().unwrap(),
+        [
+            std::ffi::OsString::from("mkdir"),
+            std::ffi::OsString::from("chown")
+        ]
+    );
+    assert_eq!(
+        read_document(root.path())["user_request"],
+        json!({"git-mirrors": {"source": "warp", "cache_framework": "git", "mount_target": []}})
+    );
 }
